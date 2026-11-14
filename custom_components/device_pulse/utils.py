@@ -1,4 +1,5 @@
 """Utility functions for Device Pulse integration."""
+import asyncio
 from dataclasses import dataclass
 import ipaddress
 import logging
@@ -42,6 +43,11 @@ async def async_get_integration_name(hass: HomeAssistant, domain: str) -> str:
     else:
         return integration.name
 
+def device_unique_key(device: dr.DeviceEntry) -> str:
+    """Return a stable key for a device (identifiers is an unordered set)."""
+    return min(device.identifiers, default=(None, device.id))[1]
+
+
 @dataclass
 class IntegrationData:
     """Holds integration data."""
@@ -55,24 +61,37 @@ async def get_valid_integrations_for_monitoring(hass: HomeAssistant, zc: zerocon
     device_registry = dr.async_get(hass)
     integrations: dict[str, IntegrationData] = {}
 
-    all_devices = list(device_registry.devices.values())
+    valid_devices = [
+        device
+        for device in device_registry.devices.values()
+        if is_device_valid_for_monitoring(hass, device_registry, device)
+    ]
+    device_config_entries = [
+        hass.config_entries.async_get_entry(device.primary_config_entry)
+        for device in valid_devices
+    ]
 
-    for device in all_devices:
-        if not is_device_valid_for_monitoring(hass, device_registry, device):
+    # Host resolution can hit the network (e.g. a live zeroconf query with its
+    # own timeout per device); run it for all devices concurrently instead of
+    # one at a time so N devices don't cost N * that timeout in the worst case.
+    hosts = await asyncio.gather(
+        *(
+            extract_device_host(hass, device, zc, device_config_entry)
+            for device, device_config_entry in zip(valid_devices, device_config_entries)
+        )
+    )
+
+    for device_config_entry, (host, _) in zip(device_config_entries, hosts):
+        if not host:
             continue
-        # Get the primary config entry for the device
-        device_config_entry = hass.config_entries.async_get_entry(device.primary_config_entry)
-        # Check if the configuration contains a valid Host parameter
-        host, _ = await extract_device_host(hass, device, zc, device_config_entry)
 
-        if host and device_config_entry.domain not in integrations:
+        if device_config_entry.domain not in integrations:
             # Get the friendly name of the integration
             friendly_name = await async_get_integration_name(hass, device_config_entry.domain)
             integrations[device_config_entry.domain] = IntegrationData(device_config_entry.domain, friendly_name, 0, False)
 
-        if host:
-            # Increment the device count for the integration
-            integrations[device_config_entry.domain].device_count += 1
+        # Increment the device count for the integration
+        integrations[device_config_entry.domain].device_count += 1
 
     return integrations
 
@@ -132,6 +151,9 @@ def remove_config_entry_orphan_entities(
     entity_registry = er.async_get(hass)
     integration = config_entry.runtime_data.integration
     valid_unique_ids = [valid_entry.unique_id for valid_entry in entities]
+    # Devices whose host could not be resolved this time (e.g. a zeroconf query
+    # timeout) keep their entities instead of being treated as orphans
+    keep_prefixes = tuple(config_entry.runtime_data.unresolved_unique_prefixes)
 
     # Find all entities for this config entry that are not in the valid list
     orphan_entities = [
@@ -140,6 +162,7 @@ def remove_config_entry_orphan_entities(
         if (
             entity_entry.config_entry_id == config_entry.entry_id
             and entity_entry.unique_id not in valid_unique_ids
+            and not entity_entry.unique_id.startswith(keep_prefixes)
             and entity_entry.platform == DOMAIN
             and entity_entry.domain == domain
         )
