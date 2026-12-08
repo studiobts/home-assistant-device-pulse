@@ -61,7 +61,7 @@ async def get_valid_integrations_for_monitoring(hass: HomeAssistant, zc: zerocon
         if not is_device_valid_for_monitoring(hass, device_registry, device):
             continue
         # Get the primary config entry for the device
-        device_config_entry = hass.config_entries.async_get_entry(device.primary_config_entry)
+        device_config_entry = hass.config_entries.async_get_entry(get_device_config_entry_id(device))
         # Check if the configuration contains a valid Host parameter
         host, _ = await extract_device_host(hass, device, zc, device_config_entry)
 
@@ -92,6 +92,29 @@ async def _async_get_host_from_zeroconf(zc: zeroconf.models.HaZeroconf, config_e
                 return str(ipaddress.IPv4Address(address))
 
     return None
+
+def get_device_config_entry_id(device: dr.DeviceEntry) -> str | None:
+    """Return the id of the config entry that owns the device.
+
+    Since Home Assistant 2026.8 a device belongs to a single config entry, exposed as
+    `config_entry_id`. `primary_config_entry` is a deprecated shim there: every access
+    reports the usage through a stack inspection, which is very slow when it runs once
+    per device on the event loop. Older versions only know `primary_config_entry`.
+    """
+    if (entry_id := getattr(device, "config_entry_id", None)) is not None:
+        return entry_id
+    return device.primary_config_entry
+
+
+def get_device_config_entry_ids(device: dr.DeviceEntry) -> set[str]:
+    """Return the ids of all config entries the device belongs to.
+
+    Replacement for the deprecated `DeviceEntry.config_entries` (see above).
+    """
+    if (entry_id := getattr(device, "config_entry_id", None)) is not None:
+        return {entry_id}
+    return set(device.config_entries)
+
 
 async def get_device_entities(
     hass: HomeAssistant,
@@ -198,16 +221,18 @@ def is_device_valid_for_monitoring(
     device_name = device.name_by_user or device.name
 
     """Check if device is valid for monitoring."""
-    if not device.primary_config_entry:
+    # Read the config entry id only once per device: it is called for every device in the registry
+    config_entry_id = get_device_config_entry_id(device)
+    if not config_entry_id:
         _LOGGER.info("Device not valid: %s (no primary_config_entry)", device_name)
         return False
 
-    entry = hass.config_entries.async_get_entry(device.primary_config_entry)
+    entry = hass.config_entries.async_get_entry(config_entry_id)
     if not entry:
         _LOGGER.info(
             "Device not valid: %s (primary_config_entry %s not found)",
             device_name,
-            device.primary_config_entry,
+            config_entry_id,
         )
         return False
 
@@ -228,7 +253,7 @@ def is_device_valid_for_monitoring(
         # (e.g., a Tasmota device connected via Wi-Fi to the router) as children of its own devices.
         # This logic prevents such associations from invalidating the current device.
         connected_device = device_registry.async_get(device.via_device_id)
-        if connected_device and connected_device.primary_config_entry == device.primary_config_entry:
+        if connected_device and get_device_config_entry_id(connected_device) == config_entry_id:
             _LOGGER.debug(
                 "Device not valid: %s (connected via_device_id: %s, %s)",
                 device_name,
@@ -276,7 +301,7 @@ async def extract_device_host(
     """Extract Host for device based on integration type."""
     # Get the primary config entry for the device
     device_config_entry = device_config_entry or hass.config_entries.async_get_entry(
-        device.primary_config_entry
+        get_device_config_entry_id(device)
     )
 
     host = None
