@@ -472,7 +472,7 @@ async def _config_entry_updated(
 
         for device_entry in devices:
             # Device primary config entry is not the updated config entry, nothing to do
-            if device_entry.primary_config_entry != updated_config_entry.entry_id:
+            if utils.get_device_config_entry_id(device_entry) != updated_config_entry.entry_id:
                 return
             # Now check if there are other config entries associated to the device that are enabled
             # if not we have to disable the device
@@ -480,7 +480,7 @@ async def _config_entry_updated(
                 entry_id not in [config_entry.entry_id, updated_config_entry.entry_id]
                 and (other_config_entry := hass.config_entries.async_get_entry(entry_id))
                 and not other_config_entry.disabled_by
-                for entry_id in device_entry.config_entries
+                for entry_id in utils.get_device_config_entry_ids(device_entry)
             ):
                 integrations = hass.data[DATA_CONFIG_KEY].integrations
                 integration = integrations.get(updated_config_entry.domain)
@@ -528,7 +528,7 @@ async def _device_registry_updated(
     reload = False
 
     # Get the primary config entry for the device
-    primary_config_entry = hass.config_entries.async_get_entry(device_entry.primary_config_entry)
+    primary_config_entry = hass.config_entries.async_get_entry(utils.get_device_config_entry_id(device_entry))
     # Check if the device belongs to a monitored integration
     belongs_to_integration = primary_config_entry and primary_config_entry.domain in monitored.keys()
     integration = (
@@ -556,7 +556,7 @@ async def _device_registry_updated(
             belonged_to_integration = False
 
             if not primary_config_entry:
-                for entry_id in device_entry.config_entries:
+                for entry_id in utils.get_device_config_entry_ids(device_entry):
                     device_config_entry = hass.config_entries.async_get_entry(entry_id)
                     if device_config_entry and device_config_entry.domain == DOMAIN:
                         for monitored_domain, monitored_integration in monitored.items():
@@ -596,7 +596,7 @@ async def _device_registry_updated(
                 if not any(
                     (config_entry := hass.config_entries.async_get_entry(entry_id))
                     and config_entry.domain != DOMAIN
-                    for entry_id in device_entry.config_entries
+                    for entry_id in utils.get_device_config_entry_ids(device_entry)
                 ):
                     device_registry.async_remove_device(device_id)
                     _LOGGER.info(
