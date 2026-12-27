@@ -65,6 +65,7 @@ from .utils import (
     format_duration,
     get_integration_devices_valid,
     get_valid_integrations_for_monitoring,
+    resolve_selected_devices,
     is_valid_hostname_or_ip,
 )
 
@@ -380,6 +381,9 @@ class DevicePingMonitorBaseFlow(abc.ABC, _FlowProtocol):
 
         self.integration_available_devices = await get_integration_devices_valid(self.hass, self.integration_selected)
 
+        self.integration_selected_devices = resolve_selected_devices(
+            self.integration_available_devices, self.integration_selected_devices
+        )
         device_count = len(self.integration_available_devices)
         data_schema = vol.Schema(
             {
@@ -985,8 +989,9 @@ class DevicePingMonitorOptionsFlow(
                 label=device_entry.name_by_user or device_entry.name,
             )
             for group_device in self.custom_group_devices
-            if (device_entry := device_registry.async_get_device(
-                identifiers={(DOMAIN, group_device.get(CONF_GROUP_DEVICE_ID))}))
+            if (device_entry := device_registry.async_get_device_by_identifier(
+                (DOMAIN, group_device.get(CONF_GROUP_DEVICE_ID)), self.config_entry.entry_id
+            ))
         ]
 
         data_schema = vol.Schema(
@@ -1021,8 +1026,9 @@ class DevicePingMonitorOptionsFlow(
                 label=device_entry.name_by_user or device_entry.name,
             )
             for group_device in self.custom_group_devices
-            if (device_entry := device_registry.async_get_device(
-                identifiers={(DOMAIN, group_device.get(CONF_GROUP_DEVICE_ID))}))
+            if (device_entry := device_registry.async_get_device_by_identifier(
+                (DOMAIN, group_device.get(CONF_GROUP_DEVICE_ID)), self.config_entry.entry_id
+            ))
         ]
 
         data_schema = vol.Schema(
@@ -1062,7 +1068,9 @@ class DevicePingMonitorOptionsFlow(
             for device in self.custom_group_devices
             if device.get(CONF_GROUP_DEVICE_ID) == self.custom_group_edit_update_device_id), None)
         device_registry = dr.async_get(self.hass)
-        device = device_registry.async_get_device(identifiers={(DOMAIN, device_selected.get(CONF_GROUP_DEVICE_ID))})
+        device = device_registry.async_get_device_by_identifier(
+            (DOMAIN, device_selected.get(CONF_GROUP_DEVICE_ID)), self.config_entry.entry_id
+        )
 
         data_schema = vol.Schema({
             vol.Required(CONF_GROUP_DEVICE_HOST, default=device_selected.get(CONF_GROUP_DEVICE_HOST)): str,

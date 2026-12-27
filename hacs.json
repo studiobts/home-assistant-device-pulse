@@ -1,5 +1,6 @@
 {
   "name": "Device Pulse",
+  "homeassistant": "2026.9.0",
   "zip_release": true,
   "filename": "device_pulse.zip"
 }

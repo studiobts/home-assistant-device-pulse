@@ -61,13 +61,13 @@ async def get_valid_integrations_for_monitoring(hass: HomeAssistant, zc: zerocon
     device_registry = dr.async_get(hass)
     integrations: dict[str, IntegrationData] = {}
 
-    all_devices = list(device_registry.devices.values())
+    all_devices = list(device_registry.devices)
 
     for device in all_devices:
         if not is_device_valid_for_monitoring(hass, device_registry, device):
             continue
-        # Get the primary config entry for the device
-        device_config_entry = hass.config_entries.async_get_entry(device.primary_config_entry)
+        # Get the config entry for the device
+        device_config_entry = hass.config_entries.async_get_entry(device.config_entry_id)
         # Check if the configuration contains a valid Host parameter
         host, _ = await extract_device_host(hass, device, zc, device_config_entry)
 
@@ -99,46 +99,52 @@ async def _async_get_host_from_zeroconf(zc: zeroconf.models.HaZeroconf, config_e
 
     return None
 
-async def get_device_entities(
-    hass: HomeAssistant,
-    device_id: str,
-    platform: str | None = None,
-    domain: str | None = None,
-) -> list[EntityEntry]:
-    """Return a list of EntityEntry objects associated with a given device_id.
 
-    Optionally filter by platform (integration providing the entity)
-    or by domain (entity domain, e.g. 'sensor', 'switch', etc.).
-    """
-    entity_registry = er.async_get(hass)
-    entity_entries = []
+def resolve_selected_devices(devices: list[dr.DeviceEntry], selected: list[str]) -> list[str]:
+    """Resolve saved composite IDs only within the monitored integration."""
+    if not selected:
+        return []
+    replacements: dict[str, list[str]] = {}
+    for device in devices:
+        if device.composite_device_id:
+            replacements.setdefault(device.composite_device_id, []).append(device.id)
+    resolved = (current for saved in selected for current in replacements.get(saved, [saved]))
+    return list(dict.fromkeys(resolved))
 
-    for entity_entry in entity_registry.entities.values():
-        if entity_entry.device_id != device_id:
-            continue
 
-        if platform is not None and entity_entry.platform != platform:
-            continue
-
-        if domain is not None and entity_entry.domain != domain:
-            continue
-
-        entity_entries.append(entity_entry)
-
-    return entity_entries
+def get_pulse_devices(
+    registry: dr.DeviceRegistry, source: dr.DeviceEntry, entry_id: str
+) -> list[dr.DeviceEntry]:
+    """Find devices owned by this monitor, including pre-split associations."""
+    matches = registry.async_get_devices(
+        identifiers=source.identifiers, connections=source.connections, config_entry_id=entry_id
+    )
+    if source.composite_device_id and len(matches) != 1:
+        siblings = registry.async_get_devices_for_composite_device_id(source.composite_device_id)
+        return [device for device in siblings if device.config_entry_id == entry_id] or matches
+    return matches
 
 
 def resolve_device_identifier(
     hass: HomeAssistant, config_entry: ConfigEntry, device: dr.DeviceEntry, domain: str
 ) -> tuple[str, dict[str, list[str]]]:
     """Prefer registered IDs over the arbitrary order of device identifiers."""
-    if len(device.identifiers) <= 1:
+    if len(device.identifiers) <= 1 and not device.composite_device_id:
         return next(iter(device.identifiers), (None, device.id))[1], {}
 
     ordered = sorted(device.identifiers, key=lambda item: (item[0] != domain, item))
     candidates = dict.fromkeys(identifier for _, identifier in ordered)
+    if not candidates:
+        candidates[device.id] = None
     conflicts: set[str] = set()
     registry = er.async_get(hass)
+    # A split can drop identifiers from the source. Its Device Pulse sibling
+    # still owns the original entities, including any disabled by the user.
+    legacy = []
+    if device.composite_device_id:
+        matches = get_pulse_devices(dr.async_get(hass), device, config_entry.entry_id)
+        if len(matches) == 1:
+            legacy = er.async_entries_for_device(registry, matches[0].id, include_disabled_entities=True)
     existing: dict[str, list[str]] = {}
     preferred = None
     # Ping is always enabled. Keep any different historical ID for each optional entity.
@@ -150,6 +156,16 @@ def resolve_device_identifier(
         ("sensor", ENTITY_TAG_LAST_RESPONSE_TIME),
         ("button", ENTITY_TAG_RESET_TOTAL_FAILED_PINGS),
     ):
+        for entry in legacy:
+            if (
+                entry.config_entry_id == config_entry.entry_id
+                and entry.platform == DOMAIN
+                and entry.domain == platform
+                and entry.unique_id.startswith(f"{DOMAIN}_")
+                and entry.unique_id.endswith(f"_{tag}")
+            ):
+                identifier = entry.unique_id.removeprefix(f"{DOMAIN}_").removesuffix(f"_{tag}")
+                candidates[identifier] = None
         for identifier in candidates:
             unique_id = f"{DOMAIN}_{identifier}_{tag}"
             entity_id = registry.async_get_entity_id(platform, DOMAIN, unique_id)
@@ -188,10 +204,10 @@ def remove_config_entry_orphan_entities(
     # Find all entities for this config entry that are not in the valid list
     orphan_entities = [
         entity_entry
-        for entity_entry in entity_registry.entities.values()
+        for entity_entry in er.async_entries_for_config_entry(entity_registry, config_entry.entry_id)
         if (
-            entity_entry.config_entry_id == config_entry.entry_id
-            and entity_entry.unique_id not in valid_unique_ids
+            entity_entry.unique_id not in valid_unique_ids
+            and entity_entry.device_id not in config_entry.runtime_data.unresolved_device_ids
             and entity_entry.platform == DOMAIN
             and entity_entry.domain == domain
         )
@@ -205,27 +221,19 @@ def remove_config_entry_orphan_entities(
             orphan_entity.name or orphan_entity.original_name,
         )
 
-    # Clean up orphan devices
+
+def remove_orphan_devices(hass: HomeAssistant, config_entry: ConfigEntry) -> None:
+    """Remove only empty Device Pulse devices after all platforms have loaded."""
+    entity_registry = er.async_get(hass)
     device_registry = dr.async_get(hass)
     devices = dr.async_entries_for_config_entry(device_registry, config_entry.entry_id)
 
     for device in devices:
-        # Check if the device has entities associated
-        device_entities = [
-            device_entity
-            for device_entity in er.async_entries_for_device(
-                entity_registry, device.id, include_disabled_entities=True
-            )
-            if device_entity.platform == DOMAIN
-        ]
-
-        if not device_entities:
-            device_registry.async_update_device(
-                device.id, remove_config_entry_id=config_entry.entry_id
-            )
+        if not er.async_entries_for_device(entity_registry, device.id, include_disabled_entities=True):
+            device_registry.async_remove_device(device.id)
             _LOGGER.warning(
-                "[%s] Unlinked orphan device [%s]",
-                integration.friendly_name,
+                "[%s] Removed orphan device [%s]",
+                config_entry.runtime_data.integration.friendly_name,
                 device.name_by_user or device.name,
             )
 
@@ -236,7 +244,7 @@ async def get_integration_devices_valid(hass: HomeAssistant, integration: Integr
 
     return [
         device
-        for device in device_registry.devices.values()
+        for device in device_registry.devices
         if is_device_valid_for_monitoring(hass, device_registry, device, integration)
     ]
 
@@ -249,17 +257,12 @@ def is_device_valid_for_monitoring(
 ) -> bool:
     device_name = device.name_by_user or device.name
 
-    """Check if device is valid for monitoring."""
-    if not device.primary_config_entry:
-        _LOGGER.info("Device not valid: %s (no primary_config_entry)", device_name)
-        return False
-
-    entry = hass.config_entries.async_get_entry(device.primary_config_entry)
+    entry = hass.config_entries.async_get_entry(device.config_entry_id)
     if not entry:
         _LOGGER.info(
-            "Device not valid: %s (primary_config_entry %s not found)",
+            "Device not valid: %s (config_entry_id %s not found)",
             device_name,
-            device.primary_config_entry,
+            device.config_entry_id,
         )
         return False
 
@@ -273,14 +276,14 @@ def is_device_valid_for_monitoring(
 
     # Exclude devices connected through another device
     if device.via_device_id:
-        # If the parent device's primary config entry is different from the current device's,
+        # If the parent device's config entry is different from the current device's,
         # the current device is considered valid. This ensures that devices managed by different
         # config entries are not excluded, even if they are linked as parent/child.
         # For example, the Fritz!Box integration performs internal matching to associate devices
         # (e.g., a Tasmota device connected via Wi-Fi to the router) as children of its own devices.
         # This logic prevents such associations from invalidating the current device.
         connected_device = device_registry.async_get(device.via_device_id)
-        if connected_device and connected_device.primary_config_entry == device.primary_config_entry:
+        if connected_device and connected_device.config_entry_id == device.config_entry_id:
             _LOGGER.debug(
                 "Device not valid: %s (connected via_device_id: %s, %s)",
                 device_name,
@@ -326,9 +329,9 @@ async def extract_device_host(
     hass: HomeAssistant, device: dr.DeviceEntry, zc: zeroconf.models.HaZeroconf, device_config_entry: ConfigEntry | None = None
 ) -> tuple[str | None, str | None]:
     """Extract Host for device based on integration type."""
-    # Get the primary config entry for the device
+    # Get the config entry for the device
     device_config_entry = device_config_entry or hass.config_entries.async_get_entry(
-        device.primary_config_entry
+        device.config_entry_id
     )
 
     host = None

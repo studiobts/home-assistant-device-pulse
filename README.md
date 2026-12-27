@@ -27,6 +27,8 @@ Device Pulse can monitor most IP-based integrations, but some require custom con
 
 ## Installation
 
+Device Pulse requires Home Assistant 2026.9.0 or later. For older installations, use Device Pulse v1.8.2.
+
 #### Method 1: HACS (Recommended)
 
 1. Install via HACS (Home Assistant Community Store)

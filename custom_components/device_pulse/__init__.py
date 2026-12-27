@@ -8,7 +8,6 @@ from typing import Any
 
 import voluptuous as vol
 
-from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange
 from homeassistant.components.ping import PingDataICMPLib, PingDataSubProcess, _can_use_icmp_lib_with_privilege
 from homeassistant.components import zeroconf
 from homeassistant.config_entries import ConfigEntry
@@ -26,7 +25,6 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import event
 from homeassistant.helpers import target as target_helpers
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util.hass_dict import HassKey
 
@@ -117,6 +115,7 @@ class ConfigMonitoredDeviceData:
 
     device: dr.DeviceEntry
     coordinator: DevicePingCoordinator
+    pulse_device_id: str | None = None
 
 
 @dataclass
@@ -125,6 +124,7 @@ class ConfigEntryRuntimeData:
 
     integration: utils.IntegrationData
     monitored: dict[str, ConfigMonitoredDeviceData] = field(default_factory=dict)
+    unresolved_device_ids: set[str] = field(default_factory=set)
     reload_task: asyncio.Task[Any] | None = None
 
 
@@ -173,16 +173,15 @@ async def _async_handle_reset_total_failed_pings_service(
         if device_id in reset_devices:
             continue
 
-        for config_entry in hass.config_entries.async_entries(DOMAIN):
-            runtime_data = getattr(config_entry, "runtime_data", None)
-            if (
-                runtime_data
-                and (monitored := runtime_data.monitored.get(device_id))
-            ):
-                monitored.coordinator.reset_total_failed_pings(entity_id)
-                reset_devices.add(device_id)
-                break
-        else:
+        config_entry = hass.config_entries.async_get_entry(entity_entry.config_entry_id)
+        runtime_data = getattr(config_entry, "runtime_data", None)
+        if runtime_data:
+            for monitored in runtime_data.monitored.values():
+                if monitored.pulse_device_id == device_id:
+                    monitored.coordinator.reset_total_failed_pings(entity_id)
+                    reset_devices.add(device_id)
+                    break
+        if device_id not in reset_devices:
             raise ServiceValidationError(
                 f"Device Pulse coordinator not found for entity: {entity_id}"
             )
@@ -245,8 +244,6 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         integrations
     )
 
-    # Register listener for config entry updates
-    async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, partial(_config_entry_updated, hass=hass))
     # Register listeners for device registry updates
     hass.bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, partial(_device_registry_updated, hass=hass))
     # Register listener for state changes of our entities
@@ -304,6 +301,7 @@ async def async_setup_entry(
 
             # Find all valid devices related to the monitored integration
             devices = await utils.get_integration_devices_valid(hass, integration)
+            selected_devices = utils.resolve_selected_devices(devices, selected_devices)
 
             _LOGGER.info("[%s] Setting-Up Monitors:", integration.friendly_name)
             _LOGGER.info("[%s]   Mode: %s", integration.friendly_name, device_mode)
@@ -375,24 +373,18 @@ async def async_setup_entry(
             else:
                 ping_arp = PingDataARP
 
-        disabled_devices = []
-
         for device in devices:
+            if device_mode == DEVICE_SELECTION_EXCLUDE and device.id in selected_devices:
+                _LOGGER.warning("[%s]   Device excluded [%s]", integration.friendly_name, device.name)
+                continue
+            if device_mode == DEVICE_SELECTION_INCLUDE and device.id not in selected_devices:
+                _LOGGER.warning("[%s]   Device not included [%s]", integration.friendly_name, device.name)
+                continue
+
             # Extract host for the device
             host, host_source = await utils.extract_device_host(hass, device, zc)
 
             if host:
-                if device.disabled:
-                    disabled_devices.append(device)
-
-                # Based on device mode we have to check if device must be monitored
-                if device_mode == DEVICE_SELECTION_EXCLUDE and device.id in selected_devices:
-                    _LOGGER.warning("[%s]   Device excluded [%s]", device.name, integration.friendly_name)
-                    continue
-                if device_mode == DEVICE_SELECTION_INCLUDE and device.id not in selected_devices:
-                    _LOGGER.warning("[%s]   Device not included [%s]", device.name, integration.friendly_name)
-                    continue
-
                 # For ARP ping, check if device ip address is in local subnet,
                 # otherwise fallback to ICMP ping
                 if ping_arp and (resolved_ip := await utils.is_host_in_local_subnet(hass, host)):
@@ -425,242 +417,89 @@ async def async_setup_entry(
                     "CONNECTED" if coordinator.data.is_alive else "DISCONNECTED",
                 )
             else:
+                # A failed lookup at startup is not a request to delete existing entities.
+                config_entry.runtime_data.unresolved_device_ids.update(
+                    match.id for match in utils.get_pulse_devices(device_registry, device, config_entry.entry_id)
+                )
                 _LOGGER.warning("[%s] Could not extract Host for device [%s]",integration.friendly_name, device.name)
 
-        for disabled_device in disabled_devices:
-            _LOGGER.warning("[%s] Keep device [%s] disabled", integration.friendly_name, disabled_device.name)
-            device_registry.async_update_device(disabled_device.id, disabled_by=disabled_device.disabled_by)
-
     await hass.config_entries.async_forward_entry_setups(config_entry, PLATFORMS)
+
+    if entry_type in (ENTRY_TYPE_INTEGRATION, ENTRY_TYPE_CUSTOM_GROUP):
+        for monitored in config_entry.runtime_data.monitored.values():
+            source = monitored.device
+            if entry_type == ENTRY_TYPE_CUSTOM_GROUP:
+                monitored.pulse_device_id = source.id
+                continue
+            # HA now registers our entities on a separate device owned by this entry.
+            matches = utils.get_pulse_devices(device_registry, source, config_entry.entry_id)
+            if len(matches) == 1:
+                monitored.pulse_device_id = matches[0].id
+                _sync_device_disabled(device_registry, matches[0], source.disabled)
+        utils.remove_orphan_devices(hass, config_entry)
 
     return True
 
 
-async def _config_entry_updated(
-    change: ConfigEntryChange, updated_config_entry: ConfigEntry, hass: HomeAssistant
+def _sync_device_disabled(
+    registry: dr.DeviceRegistry, pulse_device: dr.DeviceEntry, disabled: bool
 ) -> None:
-    """Handle updates to a config entry."""
+    """Mirror the source state without overriding user or config entry choices."""
+    if pulse_device.disabled_by not in (None, dr.DeviceEntryDisabler.INTEGRATION):
+        return
+    if pulse_device.disabled != disabled:
+        registry.async_update_device(
+            pulse_device.id, disabled_by=dr.DeviceEntryDisabler.INTEGRATION if disabled else None
+        )
+
+
+async def _device_registry_updated(device_event: Event, hass: HomeAssistant) -> None:
+    """Follow source devices only. Home Assistant manages their config entry state."""
+    device_id = device_event.data.get("device_id")
+    if not device_id:
+        return
+
+    action = device_event.data["action"]
     monitored = hass.data[DATA_CONFIG_KEY].monitored
-
-    # Only disabled config entry updates are relevant
-    if change != ConfigEntryChange.UPDATED or updated_config_entry.disabled_by is None:
-        return
-    # If the updated config entry belongs to our config entries, nothing to do
-    if updated_config_entry.domain == DOMAIN:
-        return
-    # If the updated config entry does not belong to our monitored integration, nothing to do
-    if updated_config_entry.domain not in monitored.keys():
-        return
-
-    # Get our config entry involved
-    config_entry = hass.config_entries.async_get_entry(monitored[updated_config_entry.domain].config_entry_id)
-
-    # If config entry of our integration is still enabled,
-    # and there are no other config entries enabled associated to the devices,
-    # we have to disable these devices to remain in sync with the monitored integration.
-    if not config_entry.disabled_by:
-        device_registry = dr.async_get(hass)
-        # Get all devices related to the updated config entry
-        devices = dr.async_entries_for_config_entry(device_registry, updated_config_entry.entry_id)
-        if not devices:
-            _LOGGER.debug(
-                "No device entries found into registry for config entry [%s][%s]",
-            updated_config_entry.title,
-                updated_config_entry.entry_id
-            )
+    registry = dr.async_get(hass)
+    if action == "remove":
+        # The source device is no longer in the registry. Locate its active monitor.
+        for item in monitored.values():
+            config_entry = hass.config_entries.async_get_entry(item.config_entry_id)
+            runtime = getattr(config_entry, "runtime_data", None)
+            if runtime and device_id in runtime.monitored:
+                break
+        else:
+            return
+    else:
+        device = registry.async_get(device_id, include_child_devices=False)
+        if not device:
+            return
+        owner = hass.config_entries.async_get_entry(device.config_entry_id)
+        if not owner or owner.domain not in monitored:
+            return
+        config_entry = hass.config_entries.async_get_entry(monitored[owner.domain].config_entry_id)
+        runtime = getattr(config_entry, "runtime_data", None)
+        if not runtime:
+            return
+        if action == "update":
+            monitor = runtime.monitored.get(device_id)
+            if monitor and monitor.pulse_device_id and event_changes_has_key(device_event, "disabled_by"):
+                if pulse_device := registry.async_get(monitor.pulse_device_id):
+                    _sync_device_disabled(registry, pulse_device, device.disabled)
+            return
+        if action != "create":
             return
 
-        for device_entry in devices:
-            # Device primary config entry is not the updated config entry, nothing to do
-            if device_entry.primary_config_entry != updated_config_entry.entry_id:
-                return
-            # Now check if there are other config entries associated to the device that are enabled
-            # if not we have to disable the device
-            if not any(
-                entry_id not in [config_entry.entry_id, updated_config_entry.entry_id]
-                and (other_config_entry := hass.config_entries.async_get_entry(entry_id))
-                and not other_config_entry.disabled_by
-                for entry_id in device_entry.config_entries
-            ):
-                integrations = hass.data[DATA_CONFIG_KEY].integrations
-                integration = integrations.get(updated_config_entry.domain)
-                _LOGGER.info(
-                    "[%s] Disabling device [%s] as no other config entries are enabled",
-                    integration.friendly_name,
-                    device_entry.name,
-                )
-                device_registry.async_update_device(
-                    device_entry.id,
-                    disabled_by=dr.DeviceEntryDisabler.CONFIG_ENTRY,
-                )
+    if runtime.reload_task:
+        runtime.reload_task.cancel()
 
+    async def delayed_reload() -> None:
+        await asyncio.sleep(2)
+        runtime.reload_task = None
+        await hass.config_entries.async_reload(config_entry.entry_id)
 
-async def _device_registry_updated(
-    device_event: Event, hass: HomeAssistant
-) -> None:
-    """Handle device registry updates.
-
-    We have 2 type of events:
-    - create: in this case we have to check if any config entries of the
-      device belongs to the monitored integration.
-      If true, we have to reload to add the related sensors
-    - update: the event occurs in case of any change (e.g.: disabled by someone) or
-      if the original config entry has been deleted. The device is not delete
-      because we have attached our sensors and no "remove" event occurs
-    """
-    integrations = hass.data[DATA_CONFIG_KEY].integrations
-    monitored = hass.data[DATA_CONFIG_KEY].monitored
-    action = device_event.data["action"]
-
-    if not (device_id := device_event.data.get("device_id")):
-        return
-
-    if action == "remove":
-        return
-
-    # Get device registry and device entry
-    device_registry = dr.async_get(hass)
-    device_entry = device_registry.async_get(device_id)
-
-    if not device_entry:
-        return
-
-    reload = False
-
-    # Get the primary config entry for the device
-    primary_config_entry = hass.config_entries.async_get_entry(device_entry.primary_config_entry)
-    # Check if the device belongs to a monitored integration
-    belongs_to_integration = primary_config_entry and primary_config_entry.domain in monitored.keys()
-    integration = (
-        await _async_get_or_create_integration(hass, primary_config_entry.domain)
-        if belongs_to_integration
-        else None
-    )
-
-    if action == "create" and belongs_to_integration:
-        # New device for monitored integration, reload configuration
-        _LOGGER.info(
-            "[%s] Created Device [%s]",
-            integration.friendly_name,
-            device_entry.name,
-        )
-        reload = True
-
-    elif action == "update":
-        if not belongs_to_integration:
-            # Currently not belongs to monitored integrations.
-            # Check if the device belonged to a monitored integration before the update.
-            # If primary_config_entry is None,
-            # and has a config entry which belongs to our integration,
-            # the device was deleted from a monitored integration
-            belonged_to_integration = False
-
-            if not primary_config_entry:
-                for entry_id in device_entry.config_entries:
-                    device_config_entry = hass.config_entries.async_get_entry(entry_id)
-                    if device_config_entry and device_config_entry.domain == DOMAIN:
-                        for monitored_domain, monitored_integration in monitored.items():
-                            if device_config_entry.entry_id == monitored_integration.config_entry_id:
-                                belonged_to_integration = monitored_domain
-                                break
-                    if belonged_to_integration:
-                        break
-
-            # Devices belonged to monitored integration
-            if belonged_to_integration:
-                integration = await _async_get_or_create_integration(hass, belonged_to_integration)
-
-                _LOGGER.info(
-                    "[%s] Device [%s] no more belongs to integration, "
-                    "removing all attached entities",
-                    integration.friendly_name,
-                    device_entry.name
-                )
-                # Remove all attached entities
-                entity_registry = er.async_get(hass)
-                attached_entries = await utils.get_device_entities(
-                    hass, device_id, DOMAIN
-                )
-
-                for attached_entry in attached_entries:
-                    _LOGGER.info(
-                        "[%s] Removing attached entity [%s] from device [%s]",
-                        integration.friendly_name,
-                        attached_entry.name or attached_entry.original_name,
-                        device_entry.name,
-                    )
-                    entity_registry.async_remove(attached_entry.entity_id)
-
-                # Now if device do not belongs on other integrations than this one,
-                # we can safely delete it
-                if not any(
-                    (config_entry := hass.config_entries.async_get_entry(entry_id))
-                    and config_entry.domain != DOMAIN
-                    for entry_id in device_entry.config_entries
-                ):
-                    device_registry.async_remove_device(device_id)
-                    _LOGGER.info(
-                        "[%s] Device [%s] no more belongs to any other integration and "
-                        "has been removed",
-                        integration.friendly_name,
-                        device_entry.name,
-                    )
-
-                reload = True
-
-        elif event_changes_has_key(device_event, "disabled_by"):
-            # Device belongs to monitored integration and was enabled,
-            # find all entities and synchronize status
-            _LOGGER.info(
-                "[%s] Device [%s] has been [%s], "
-                "synchronizing entities status",
-                integration.friendly_name,
-                device_entry.name,
-                "disabled" if device_entry.disabled else "enabled",
-            )
-            entity_registry = er.async_get(hass)
-            attached_entries = await utils.get_device_entities(
-                hass, device_id, DOMAIN
-            )
-
-            for attached_entry in attached_entries:
-                if (
-                    not device_entry.disabled
-                    and attached_entry.disabled_by is er.RegistryEntryDisabler.USER
-                ):
-                    _LOGGER.warning(
-                        "[%s] Skipping enable for entity [%s] since was disabled by USER",
-                        integration.friendly_name,
-                        attached_entry.name or attached_entry.original_name,
-                    )
-                    continue
-
-                if device_entry.disabled != attached_entry.disabled:
-                    disabled_by = (
-                        er.RegistryEntryDisabler.INTEGRATION
-                        if device_entry.disabled
-                        else None
-                    )
-                    entity_registry.async_update_entity(
-                        attached_entry.entity_id,
-                        disabled_by=disabled_by,
-                    )
-
-    if reload:
-        _LOGGER.info("[%s] Reloading config entry", integration.friendly_name)
-        config_entry = hass.config_entries.async_get_entry(monitored[integration.domain].config_entry_id)
-
-        # Prevent multiple reloads
-        if config_entry.runtime_data.reload_task:
-            config_entry.runtime_data.reload_task.cancel()
-
-        # Schedule reload with a small delay
-        async def delayed_reload() -> None:
-            await asyncio.sleep(2)
-            await hass.config_entries.async_reload(config_entry.entry_id)
-            _LOGGER.info("[%s] Config entry reloaded!", integration.friendly_name)
-
-        config_entry.runtime_data.reload_task = hass.async_create_task(delayed_reload())
+    runtime.reload_task = hass.async_create_task(delayed_reload())
 
 
 async def _state_changed(
@@ -718,6 +557,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if entry.data.get(CONF_ENTRY_TYPE) == ENTRY_TYPE_INTEGRATION:
         domain = entry.data.get(CONF_INTEGRATION)
         hass.data[DATA_CONFIG_KEY].monitored.pop(domain)
+        if entry.runtime_data.reload_task:
+            entry.runtime_data.reload_task.cancel()
 
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
