@@ -45,9 +45,10 @@ class BaseCoordinatorEntity(CoordinatorEntity[DevicePingCoordinator], abc.ABC):
         self._device: dr.DeviceEntry = device
         self._integration: IntegrationData = integration
 
-        # Build unique_id based on identifier
-        device_id = next(iter(device.identifiers), (None, device.id))[1]
-        self._attr_unique_id = f"{DOMAIN}_{device_id}_{self._tag}"
+        registered = coordinator.registered_unique_ids.get(self._tag)
+        self._attr_unique_id = (
+            registered[0] if registered else f"{DOMAIN}_{coordinator.device_identifier}_{self._tag}"
+        )
         self._attr_name = f"{device.name_by_user or device.name} {self._name_suffix}"
 
         self._configure()

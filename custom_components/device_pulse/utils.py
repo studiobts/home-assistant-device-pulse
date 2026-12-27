@@ -17,6 +17,12 @@ from homeassistant.helpers.entity_registry import RegistryEntry as EntityEntry
 
 from .const import (
     DOMAIN,
+    ENTITY_TAG_PING_STATUS,
+    ENTITY_TAG_PINGS_FAILED_COUNT,
+    ENTITY_TAG_TOTAL_FAILED_PINGS_COUNT,
+    ENTITY_TAG_RESET_TOTAL_FAILED_PINGS,
+    ENTITY_TAG_DISCONNECTED_SINCE,
+    ENTITY_TAG_LAST_RESPONSE_TIME,
     HOST_PARAM_NAMES,
     CONF_ENTRY_TYPE,
     ENTRY_TYPE_CUSTOM_GROUP,
@@ -122,6 +128,47 @@ async def get_device_entities(
     return entity_entries
 
 
+def resolve_device_identifier(
+    hass: HomeAssistant, config_entry: ConfigEntry, device: dr.DeviceEntry, domain: str
+) -> tuple[str, dict[str, list[str]]]:
+    """Prefer registered IDs over the arbitrary order of device identifiers."""
+    if len(device.identifiers) <= 1:
+        return next(iter(device.identifiers), (None, device.id))[1], {}
+
+    ordered = sorted(device.identifiers, key=lambda item: (item[0] != domain, item))
+    candidates = dict.fromkeys(identifier for _, identifier in ordered)
+    conflicts: set[str] = set()
+    registry = er.async_get(hass)
+    existing: dict[str, list[str]] = {}
+    preferred = None
+    # Ping is always enabled. Keep any different historical ID for each optional entity.
+    for platform, tag in (
+        ("binary_sensor", ENTITY_TAG_PING_STATUS),
+        ("sensor", ENTITY_TAG_PINGS_FAILED_COUNT),
+        ("sensor", ENTITY_TAG_TOTAL_FAILED_PINGS_COUNT),
+        ("sensor", ENTITY_TAG_DISCONNECTED_SINCE),
+        ("sensor", ENTITY_TAG_LAST_RESPONSE_TIME),
+        ("button", ENTITY_TAG_RESET_TOTAL_FAILED_PINGS),
+    ):
+        for identifier in candidates:
+            unique_id = f"{DOMAIN}_{identifier}_{tag}"
+            entity_id = registry.async_get_entity_id(platform, DOMAIN, unique_id)
+            if not entity_id or not (entry := registry.async_get(entity_id)):
+                continue
+            if entry.config_entry_id != config_entry.entry_id:
+                conflicts.add(identifier)
+                continue
+            if preferred is None:
+                preferred = identifier
+            existing.setdefault(tag, []).append(unique_id)
+        if len(existing.get(tag, ())) > 1:
+            _LOGGER.warning("Preserving multiple registered IDs for device %s (%s)", device.id, tag)
+
+    if preferred is None or preferred in conflicts:
+        preferred = next((value for value in candidates if value not in conflicts), device.id)
+    return preferred, existing
+
+
 def remove_config_entry_orphan_entities(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
@@ -131,7 +178,12 @@ def remove_config_entry_orphan_entities(
     """Remove orphan entities for a given config entry."""
     entity_registry = er.async_get(hass)
     integration = config_entry.runtime_data.integration
-    valid_unique_ids = [valid_entry.unique_id for valid_entry in entities]
+    valid_unique_ids = {valid_entry.unique_id for valid_entry in entities}
+    # Protect ambiguous matches only while the corresponding entity is enabled.
+    for monitored in config_entry.runtime_data.monitored.values():
+        for matches in monitored.coordinator.registered_unique_ids.values():
+            if matches[0] in valid_unique_ids:
+                valid_unique_ids.update(matches)
 
     # Find all entities for this config entry that are not in the valid list
     orphan_entities = [

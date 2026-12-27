@@ -26,7 +26,7 @@ from .const import (
     PING_METHOD_ICMP
 )
 from .arping import PingDataARP
-from .utils import IntegrationData, format_duration
+from .utils import IntegrationData, format_duration, resolve_device_identifier
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -60,6 +60,9 @@ class DevicePingCoordinator(DataUpdateCoordinator[PingResult]):
         """Initialize the coordinator."""
         self.integration: IntegrationData = integration
         self.device_entry: DeviceEntry = device_entry
+        self.device_identifier, self.registered_unique_ids = resolve_device_identifier(
+            hass, config_entry, device_entry, integration.domain
+        )
         self.host_source: str = host_source
         self.ping = ping
         self.ping_interval = ping_interval * 1000  # Convert to milliseconds
